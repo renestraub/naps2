@@ -61,18 +61,18 @@ internal class DragOutFilePromiseDelegate : NSFilePromiseProviderDelegate
     }
 
     public override void WritePromiseToUrl(NSFilePromiseProvider filePromiseProvider, NSUrl url,
-        Action<NSError> completionHandler)
+        Action<NSError?>? completionHandler)
     {
         try
         {
             var file = ((DragOutFilePromiseProvider) filePromiseProvider).File;
             file.Save(url.Path ?? throw new InvalidOperationException("Expected a file URL"));
-            completionHandler(null!);
+            completionHandler?.Invoke(null);
         }
         catch (Exception ex)
         {
             Log.ErrorException("Error writing file for drag", ex);
-            completionHandler(NSError.FromDomain(NSError.CocoaErrorDomain, FILE_WRITE_UNKNOWN_ERROR));
+            completionHandler?.Invoke(NSError.FromDomain(NSError.CocoaErrorDomain, FILE_WRITE_UNKNOWN_ERROR));
         }
     }
 

@@ -503,7 +503,7 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
     {
     }
 
-    public override void DraggingSessionWillBegin(NSCollectionView collectionView, NSDraggingSession draggingSession,
+    public override void DraggingSessionWillBegin(NSCollectionView collectionView, NSDraggingSession session,
         CGPoint screenPoint, NSSet indexPaths)
     {
         if (_dragOutFileDelegate == null)
@@ -522,7 +522,7 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
             }
             var images = indices.Take(MAX_DRAG_STACK_SIZE)
                 .Select(i => _behavior.GetImage(this, _dataSource.Items[i])).ToList();
-            draggingSession.EnumerateDraggingItems(default, _view,
+            session.EnumerateDraggingItems(default, _view,
                 NSArray.FromObjects(new Class(typeof(NSPasteboardItem))), null!,
                 (NSDraggingItem draggingItem, nint _, ref bool _) =>
                 {
