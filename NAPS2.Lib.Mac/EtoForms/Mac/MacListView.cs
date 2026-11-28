@@ -307,7 +307,9 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
         {
             var size = _behavior.GetImage(this, item).Size;
             var max = (double) Math.Max(size.Width, size.Height);
-            return new CGSize(size.Width * ImageSize.Width / max, size.Height * ImageSize.Width / max);
+            // Leave space around the image for the selection border
+            var inset = 2 * ListViewItem.SELECTION_INSET;
+            return new CGSize(size.Width * ImageSize.Width / max + inset, size.Height * ImageSize.Width / max + inset);
         }
     }
 

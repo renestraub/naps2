@@ -7,6 +7,12 @@ namespace NAPS2.EtoForms.Mac;
 
 public class ListViewItem : NSCollectionViewItem
 {
+    // For image items, the selection border is drawn around the image (with a small gap) rather than over it, similar
+    // to the Photos app. This is the space reserved on each side of the image for that.
+    public const int SELECTION_INSET = SELECTION_BORDER_WIDTH + SELECTION_GAP;
+    private const int SELECTION_BORDER_WIDTH = 4;
+    private const int SELECTION_GAP = 3;
+
     private readonly Image? _itemImage;
     private readonly string? _label;
     private readonly bool _checkbox;
@@ -15,6 +21,7 @@ public class ListViewItem : NSCollectionViewItem
     private bool _selected;
     private readonly ColorScheme _colorScheme;
     private NSImageView? _imageView;
+    private NSView? _selectionView;
 
     public ListViewItem(Image? itemImage, string? label, bool checkbox, ColorScheme colorScheme,
         Action<bool>? checkedChanged, bool selected, Action onActivate)
@@ -30,9 +37,6 @@ public class ListViewItem : NSCollectionViewItem
 
     public override void LoadView()
     {
-        // TODO: Add padding/insets for the image from its border? Ideally the border shouldn't cover the actual image
-        // The Photos app also interestingly has a 1px white between the image and the blue selection border
-        // Though we're doing it differently as we have the black border always
         if (_checkbox)
         {
             // Note we can't use NSButton.CreateCheckbox due to https://github.com/xamarin/xamarin-macios/issues/17635
@@ -72,16 +76,23 @@ public class ListViewItem : NSCollectionViewItem
         }
         else
         {
-            _imageView = new NSImageView
+            // The outer view draws the selection border, the image is inset by SELECTION_INSET and keeps its own
+            // (unselected) border
+            var size = new CGSize(100, 100);
+            _selectionView = new NSView(new CGRect(CGPoint.Empty, size)) { WantsLayer = true };
+            _imageView = new NSImageView(new CGRect(SELECTION_INSET, SELECTION_INSET,
+                size.Width - 2 * SELECTION_INSET, size.Height - 2 * SELECTION_INSET))
             {
                 WantsLayer = true,
                 Layer = new CALayer
                 {
                     MasksToBounds = true,
                     Contents = _itemImage.ToCG()
-                }
+                },
+                AutoresizingMask = NSViewResizingMask.WidthSizable | NSViewResizingMask.HeightSizable
             };
-            View = _imageView;
+            _selectionView.AddSubview(_imageView);
+            View = _selectionView;
         }
         View.WantsLayer = true;
         UpdateViewForSelectedState();
@@ -109,9 +120,20 @@ public class ListViewItem : NSCollectionViewItem
     private void UpdateViewForSelectedState()
     {
         if (_checkbox) return;
+        if (_selectionView != null)
+        {
+            var selectionLayer = _selectionView.Layer!;
+            selectionLayer.BorderWidth = Selected ? SELECTION_BORDER_WIDTH : 0;
+            selectionLayer.CornerRadius = SELECTION_BORDER_WIDTH;
+            selectionLayer.BorderColor = NSColor.SelectedContentBackground.ToCG();
+            var imageLayer = _imageView!.Layer!;
+            imageLayer.BorderWidth = 1;
+            imageLayer.BorderColor = _colorScheme.BorderColor.ToCG();
+            return;
+        }
         var layer = View.Layer!;
-        layer.BorderWidth = Selected ? 3 : _label == null ? 1 : 0;
-        layer.CornerRadius = _label == null ? 0 : 4;
+        layer.BorderWidth = Selected ? 3 : 0;
+        layer.CornerRadius = 4;
         layer.BorderColor = Selected ? NSColor.SelectedContentBackground.ToCG() : _colorScheme.BorderColor.ToCG();
     }
 }
