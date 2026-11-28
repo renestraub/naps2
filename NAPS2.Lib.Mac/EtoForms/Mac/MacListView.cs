@@ -11,17 +11,29 @@ namespace NAPS2.EtoForms.Mac;
 
 public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> where T : notnull
 {
+    private const int MAX_DRAG_STACK_SIZE = 5;
+    private const int DRAG_STACK_OFFSET = 10;
+    private const int DRAG_STACK_CORNER_RADIUS = 6;
+    private const double DRAG_STACK_SHADE_PER_LEVEL = 0.15;
+
     private readonly ListViewBehavior<T> _behavior;
     private readonly NSCollectionView _view = new();
     private readonly NSScrollView _scrollView = new();
     private readonly Panel _panel = new();
     private readonly NSCollectionViewLayout _layout;
     private readonly ListViewDataSource<T> _dataSource;
+    // Items hidden for the duration of a drag (see DraggingSessionWillBegin)
+    private readonly List<NSCollectionViewItem> _hiddenDragItems = [];
 
     private ListSelection<T> _selection = ListSelection.Empty<T>();
     private bool _refreshing;
     private ContextMenu? _contextMenu;
     private NSIndexPath? _lastClickedIndexPath;
+    private DragOutFilePromiseDelegate? _dragOutFileDelegate;
+    // The items being dragged out as a single file, as determined in GetPasteboardWriter
+    private int[] _dragOutIndices = [];
+    // The item under the mouse when the drag started
+    private int _dragStartIndex = -1;
 
     public MacListView(ListViewBehavior<T> behavior)
     {
@@ -56,6 +68,12 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
         if (_behavior.AllowFileDrop)
         {
             _view.RegisterForDraggedTypes([NSPasteboard.NSPasteboardTypeFileUrl]);
+        }
+        if (_behavior.AllowDragDrop && _behavior.AllowDragOutFiles)
+        {
+            // Allow dragging items outside the app (e.g. to Finder) as files
+            _dragOutFileDelegate = new DragOutFilePromiseDelegate();
+            _view.SetDraggingSource(NSDragOperation.Copy, false);
         }
         _scrollView.DocumentView = _view;
         _panel.Content = _scrollView.ToEto();
@@ -408,6 +426,9 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
 
     public override bool CanDragItems(NSCollectionView collectionView, NSIndexSet indexes, NSEvent evt)
     {
+        var point = _view.ConvertPointFromView(evt.LocationInWindow, null);
+        var indexPath = _view.GetIndexPath(point);
+        _dragStartIndex = indexPath != null ? (int) indexPath.Item : -1;
         return _behavior.AllowDragDrop && indexes.Count > 0;
     }
 
@@ -415,16 +436,61 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
     {
         try
         {
-            var item = new NSPasteboardItem();
-            var binaryData = _behavior.SerializeCustomDragData([_dataSource.Items[(int) indexPath.Item]]);
-            item.SetDataForType(NSData.FromArray(binaryData), _behavior.CustomDragDataType);
-            return item;
+            var index = (int) indexPath.Item;
+            if (_dragOutFileDelegate == null)
+            {
+                return CreateCustomDataPasteboardItem(NSData.FromArray(
+                    _behavior.SerializeCustomDragData([_dataSource.Items[index]])));
+            }
+
+            // All dragged items are exported as a single file (one PDF). So that the drag shows (and Finder counts) a
+            // single item, only the first dragged item (in display order) gets a pasteboard writer, which holds the
+            // file promise plus the custom data for all dragged items. Returning null excludes the other items.
+            var draggedIndices = GetDraggedIndices(index);
+            if (index != draggedIndices[0])
+            {
+                return null;
+            }
+            _dragOutIndices = draggedIndices;
+            var draggedItems = draggedIndices.Select(i => _dataSource.Items[i]).ToArray();
+            var customData = NSData.FromArray(_behavior.SerializeCustomDragData(draggedItems));
+            try
+            {
+                var file = _behavior.GetDragOutFile(draggedItems);
+                return new DragOutFilePromiseProvider(file, _dragOutFileDelegate, _behavior.CustomDragDataType,
+                    customData);
+            }
+            catch (Exception ex)
+            {
+                // Fall back to only supporting drag and drop within the app
+                Log.ErrorException("Error creating file promise for drag", ex);
+                return CreateCustomDataPasteboardItem(customData);
+            }
         }
         catch (Exception ex)
         {
             Log.ErrorException("Error serializing data for drag", ex);
         }
         return null;
+    }
+
+    private NSPasteboardItem CreateCustomDataPasteboardItem(NSData customData)
+    {
+        var item = new NSPasteboardItem();
+        item.SetDataForType(customData, _behavior.CustomDragDataType);
+        return item;
+    }
+
+    private int[] GetDraggedIndices(int index)
+    {
+        // Dragging a selected item drags the whole selection; otherwise only that item is dragged
+        var selected = _view.SelectionIndexes.Select(x => (int) x).Where(x => x < _dataSource.Items.Count).ToList();
+        if (!selected.Contains(index))
+        {
+            return [index];
+        }
+        selected.Sort();
+        return selected.ToArray();
     }
 
     public override void UpdateDraggingItemsForDrag(NSCollectionView collectionView, INSDraggingInfo draggingInfo)
@@ -437,9 +503,112 @@ public class MacListView<T> : NSCollectionViewDelegateFlowLayout, IListView<T> w
     {
     }
 
+    public override void DraggingSessionWillBegin(NSCollectionView collectionView, NSDraggingSession draggingSession,
+        CGPoint screenPoint, NSSet indexPaths)
+    {
+        if (_dragOutFileDelegate == null)
+        {
+            return;
+        }
+        try
+        {
+            // When dragging out files, multiple items are dragged as a single item (see GetPasteboardWriter), as they
+            // end up in a single file. To show that all of them are being dragged, its image is a stack of all items.
+            // Note indexPaths only contains the single item actually being dragged.
+            var indices = _dragOutIndices.Where(i => i < _dataSource.Items.Count).ToArray();
+            if (indices.Length < 2)
+            {
+                return;
+            }
+            var images = indices.Take(MAX_DRAG_STACK_SIZE)
+                .Select(i => _behavior.GetImage(this, _dataSource.Items[i])).ToList();
+            draggingSession.EnumerateDraggingItems(default, _view,
+                NSArray.FromObjects(new Class(typeof(NSPasteboardItem))), null!,
+                (NSDraggingItem draggingItem, nint _, ref bool _) =>
+                {
+                    // Put the stack where the item under the mouse is (rather than where the first item is), so it
+                    // keeps the same position relative to the mouse as when the drag started
+                    var frame = indices.Contains(_dragStartIndex)
+                        ? _view.GetFrameForItem(_dragStartIndex)
+                        : draggingItem.DraggingFrame;
+                    var (stackImage, stackSize) = CreateDragStackImage(images, frame.Size);
+                    var extra = stackSize.Height - frame.Height;
+                    // The first item is on top, with the other items peeking out behind it (down and right)
+                    var stackFrame = new CGRect(frame.X, _view.IsFlipped ? frame.Y : frame.Y - extra,
+                        stackSize.Width, stackSize.Height);
+                    draggingItem.SetDraggingFrame(stackFrame, stackImage);
+                });
+
+            // The collection view hides the item being dragged, which is only the first one. As the other items are
+            // part of the stack too, hide them as well so all dragged items look the same. They're shown again when
+            // the drag ends (dragging out is a copy, so the items themselves aren't removed).
+            foreach (var i in indices.Skip(1))
+            {
+                if (_view.GetItem(NSIndexPath.Create(0, i)) is { View: { } itemView } viewItem)
+                {
+                    itemView.AlphaValue = 0;
+                    _hiddenDragItems.Add(viewItem);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            // Not critical, the drag still works with the default image
+            Log.ErrorException("Error creating drag image", ex);
+        }
+    }
+
+    private static (NSImage image, CGSize size) CreateDragStackImage(List<Image> images, CGSize itemSize)
+    {
+        var extra = DRAG_STACK_OFFSET * (images.Count - 1);
+        var size = new CGSize(itemSize.Width + extra, itemSize.Height + extra);
+        var stackImage = NSImage.ImageWithSize(size, false, _ =>
+        {
+            // Draw back to front, so the first item ends up on top at the top-left (image coordinates are not flipped,
+            // so y = extra is the top)
+            for (int i = images.Count - 1; i >= 0; i--)
+            {
+                var image = images[i].ToNS();
+                var scale = Math.Min(itemSize.Width / image.Size.Width, itemSize.Height / image.Size.Height);
+                var width = image.Size.Width * scale;
+                var height = image.Size.Height * scale;
+                var rect = new CGRect(
+                    i * DRAG_STACK_OFFSET + (itemSize.Width - width) / 2,
+                    extra - i * DRAG_STACK_OFFSET + (itemSize.Height - height) / 2,
+                    width, height);
+                var path = NSBezierPath.FromRoundedRect(rect, DRAG_STACK_CORNER_RADIUS, DRAG_STACK_CORNER_RADIUS);
+                NSGraphicsContext.GlobalSaveGraphicsState();
+                path.AddClip();
+                NSColor.White.SetFill();
+                path.Fill();
+                image.Draw(rect, CGRect.Empty, NSCompositingOperation.SourceOver, 1);
+                if (i > 0)
+                {
+                    // Items further back are darker
+                    NSColor.FromWhite(0, (nfloat) Math.Min(i * DRAG_STACK_SHADE_PER_LEVEL, 0.6)).SetFill();
+                    path.Fill();
+                }
+                NSGraphicsContext.GlobalRestoreGraphicsState();
+                NSColor.FromWhite(0.5f, 0.8f).SetStroke();
+                path.LineWidth = 1;
+                path.Stroke();
+            }
+            return true;
+        });
+        return (stackImage, size);
+    }
+
     public override void DraggingSessionEnded(NSCollectionView collectionView, NSDraggingSession draggingSession,
         CGPoint screenPoint,
         NSDragOperation dragOperation)
     {
+        foreach (var viewItem in _hiddenDragItems)
+        {
+            if (viewItem.View is { } itemView)
+            {
+                itemView.AlphaValue = 1;
+            }
+        }
+        _hiddenDragItems.Clear();
     }
 }

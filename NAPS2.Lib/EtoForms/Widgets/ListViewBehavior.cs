@@ -39,4 +39,10 @@ public abstract class ListViewBehavior<T> where T : notnull
     public virtual byte[] MergeCustomDragData(byte[][] dataItems) => throw new NotSupportedException();
 
     public virtual DragEffects GetCustomDragEffect(byte[] data) => throw new NotSupportedException();
+
+    // Dragging items outside the application as a file is currently only implemented on Mac
+    public virtual bool AllowDragOutFiles => false;
+
+    // The items are in display order and are all exported as a single file
+    public virtual DragOutFile GetDragOutFile(T[] items) => throw new NotSupportedException();
 }
